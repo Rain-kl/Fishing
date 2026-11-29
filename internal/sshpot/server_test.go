@@ -201,3 +201,76 @@ func TestSSHServerInteractivePTYShell(t *testing.T) {
 		}
 	}
 }
+
+func TestSSHServerAntiHoneypotProbeSession(t *testing.T) {
+	_, addr, logsPtr, mu := startTestServer(t)
+
+	cfg := &ssh.ClientConfig{
+		User:            "ops",
+		Auth:            []ssh.AuthMethod{ssh.Password("secret-password")},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	}
+	client, err := ssh.Dial("tcp", addr, cfg)
+	if err != nil {
+		t.Fatalf("ssh.Dial failed: %v", err)
+	}
+	defer client.Close()
+
+	sess, err := client.NewSession()
+	if err != nil {
+		t.Fatalf("NewSession failed: %v", err)
+	}
+	defer sess.Close()
+
+	stdin, err := sess.StdinPipe()
+	if err != nil {
+		t.Fatalf("StdinPipe failed: %v", err)
+	}
+	var stdout bytes.Buffer
+	sess.Stdout = &stdout
+
+	if err := sess.Shell(); err != nil {
+		t.Fatalf("Shell failed: %v", err)
+	}
+
+	cmds := []string{
+		`sh -c 'printf '\''\n%s|%s\n'\'' '\''probe_math'\'' "$((494*48+87))"'` + "\n",
+		`sh -c 'f_test() { printf '\''\n%s|%s\n'\'' '\''probe_fn'\'' "$1|$#"; }; f_test '\''argval'\'''` + "\n",
+		`echo 'direct_math|'"$((80*440+72))"` + "\n",
+		"exit 0\n",
+	}
+	for _, c := range cmds {
+		if _, err := io.WriteString(stdin, c); err != nil {
+			t.Fatalf("write command failed: %v", err)
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	if err := sess.Wait(); err != nil {
+		t.Fatalf("shell wait failed: %v", err)
+	}
+
+	outStr := stdout.String()
+	for _, want := range []string{
+		"probe_math|23799",
+		"probe_fn|argval|1",
+		"direct_math|35272",
+	} {
+		if !strings.Contains(outStr, want) {
+			t.Fatalf("expected %q in SSH output, got %q", want, outStr)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	var cmdCount int
+	for _, l := range *logsPtr {
+		if l.EventType == model.EventCommand {
+			cmdCount++
+		}
+	}
+	if cmdCount < 4 {
+		t.Fatalf("expected at least 4 recorded commands, got %d", cmdCount)
+	}
+}

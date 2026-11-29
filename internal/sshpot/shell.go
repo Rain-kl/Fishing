@@ -1,25 +1,112 @@
 package sshpot
 
 import (
+	"crypto/rand"
+	"encoding/binary"
 	"fmt"
+	"maps"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
 
+const (
+	maxShellDepth = 16
+	maxShellSteps = 256
+)
+
+var simulatedBinaries = map[string]string{
+	"sh":       "/bin/sh",
+	"bash":     "/bin/bash",
+	"dash":     "/bin/dash",
+	"printf":   "/usr/bin/printf",
+	"echo":     "/bin/echo",
+	"cat":      "/bin/cat",
+	"ls":       "/bin/ls",
+	"pwd":      "/bin/pwd",
+	"uname":    "/bin/uname",
+	"id":       "/usr/bin/id",
+	"whoami":   "/usr/bin/whoami",
+	"hostname": "/bin/hostname",
+	"ps":       "/bin/ps",
+	"ip":       "/sbin/ip",
+	"ifconfig": "/sbin/ifconfig",
+	"ss":       "/bin/ss",
+	"netstat":  "/bin/netstat",
+	"df":       "/bin/df",
+	"free":     "/usr/bin/free",
+	"uptime":   "/usr/bin/uptime",
+	"w":        "/usr/bin/w",
+	"who":      "/usr/bin/who",
+	"last":     "/usr/bin/last",
+	"date":     "/bin/date",
+	"env":      "/usr/bin/env",
+	"sleep":    "/bin/sleep",
+	"true":     "/bin/true",
+	"false":    "/bin/false",
+	"which":    "/usr/bin/which",
+	"wget":     "/usr/bin/wget",
+	"curl":     "/usr/bin/curl",
+	"base64":   "/usr/bin/base64",
+	"tr":       "/usr/bin/tr",
+	"awk":      "/usr/bin/awk",
+	"sed":      "/bin/sed",
+	"grep":     "/bin/grep",
+	"python3":  "/usr/bin/python3",
+	"scp":      "/usr/bin/scp",
+	"tar":      "/bin/tar",
+	"gzip":     "/bin/gzip",
+	"dd":       "/bin/dd",
+	"chmod":    "/bin/chmod",
+	"chown":    "/bin/chown",
+	"mkdir":    "/bin/mkdir",
+	"touch":    "/usr/bin/touch",
+	"rm":       "/bin/rm",
+	"mv":       "/bin/mv",
+	"cp":       "/bin/cp",
+	"head":     "/usr/bin/head",
+	"tail":     "/usr/bin/tail",
+	"wc":       "/usr/bin/wc",
+	"cut":      "/usr/bin/cut",
+	"sort":     "/usr/bin/sort",
+	"uniq":     "/usr/bin/uniq",
+	"kill":     "/bin/kill",
+	"openssl":  "/usr/bin/openssl",
+	"sudo":     "/usr/bin/sudo",
+	"su":       "/bin/su",
+}
+
+var shellBuiltins = map[string]struct{}{
+	"cd": {}, "echo": {}, "printf": {}, "pwd": {}, "exit": {}, "logout": {},
+	"return": {}, "set": {}, "shift": {}, "export": {}, "unset": {}, "local": {},
+	"command": {}, "type": {}, "true": {}, "false": {}, ":": {}, "history": {},
+	"help": {}, "clear": {},
+}
+
 // FakeShell emulates an isolated, stateless-to-host Linux shell purely in memory.
 // It never runs external processes, reads host files, or makes network requests.
 type FakeShell struct {
-	username  string
-	hostname  string
-	homeDir   string
-	cwd       string
-	startedAt time.Time
-	sourceIP  string
-	history   []string
-	dirs      map[string][]fakeEntry
-	files     map[string]string
+	username   string
+	hostname   string
+	homeDir    string
+	cwd        string
+	startedAt  time.Time
+	sourceIP   string
+	history    []string
+	dirs       map[string][]fakeEntry
+	files      map[string]string
+	shellName  string
+	pid        int
+	pidCounter *int
+	lastExit   int
+	posArgs    []string
+	vars       map[string]string
+	funcs      map[string]string
+	depth      int
+	steps      *int
+	returned   bool
 }
 
 type fakeEntry struct {
@@ -37,19 +124,86 @@ func NewFakeShell(username, sourceIP string) *FakeShell {
 		homeDir = "/root"
 	}
 
+	basePID := randomStartPID()
+	pidCounter := basePID
+	steps := 0
+
 	s := &FakeShell{
-		username:  username,
-		hostname:  "prod-web-01",
-		homeDir:   homeDir,
-		cwd:       homeDir,
-		startedAt: time.Now().UTC(),
-		sourceIP:  sourceIP,
-		history:   make([]string, 0, 32),
-		dirs:      make(map[string][]fakeEntry),
-		files:     make(map[string]string),
+		username:   username,
+		hostname:   "prod-web-01",
+		homeDir:    homeDir,
+		cwd:        homeDir,
+		startedAt:  time.Now().UTC(),
+		sourceIP:   sourceIP,
+		history:    make([]string, 0, 32),
+		dirs:       make(map[string][]fakeEntry),
+		files:      make(map[string]string),
+		shellName:  "bash",
+		pid:        basePID,
+		pidCounter: &pidCounter,
+		posArgs:    nil,
+		vars: map[string]string{
+			"USER":     username,
+			"LOGNAME":  username,
+			"HOME":     homeDir,
+			"PWD":      homeDir,
+			"SHELL":    "/bin/bash",
+			"PATH":     "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+			"LANG":     "C.UTF-8",
+			"HOSTNAME": "prod-web-01",
+			"TERM":     "xterm-256color",
+		},
+		funcs: make(map[string]string),
+		steps: &steps,
 	}
 	s.initFilesystem()
 	return s
+}
+
+func randomStartPID() int {
+	var b [2]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return 1420
+	}
+	return 1200 + int(binary.BigEndian.Uint16(b[:]))%25000
+}
+
+func (s *FakeShell) nextPID() int {
+	if s.pidCounter == nil {
+		p := s.pid + 1
+		s.pidCounter = &p
+		return p
+	}
+	*s.pidCounter += 2
+	return *s.pidCounter
+}
+
+func (s *FakeShell) cloneSubshell(shellName string, args []string) *FakeShell {
+	if shellName == "" {
+		shellName = s.shellName
+	}
+	posCopy := make([]string, len(args))
+	copy(posCopy, args)
+
+	return &FakeShell{
+		username:   s.username,
+		hostname:   s.hostname,
+		homeDir:    s.homeDir,
+		cwd:        s.cwd,
+		startedAt:  s.startedAt,
+		sourceIP:   s.sourceIP,
+		dirs:       s.dirs,
+		files:      s.files,
+		shellName:  shellName,
+		pid:        s.nextPID(),
+		pidCounter: s.pidCounter,
+		lastExit:   s.lastExit,
+		posArgs:    posCopy,
+		vars:       maps.Clone(s.vars),
+		funcs:      maps.Clone(s.funcs),
+		depth:      s.depth + 1,
+		steps:      s.steps,
+	}
 }
 
 func (s *FakeShell) initFilesystem() {
@@ -168,8 +322,46 @@ func (s *FakeShell) Prompt() string {
 	return fmt.Sprintf("%s@%s:%s%s ", s.username, s.hostname, displayDir, symbol)
 }
 
-// Execute evaluates a single command line (supporting `;` and `&&` separators)
-// and returns simulated output, exit status, and whether the session should terminate.
+func (s *FakeShell) lookupVar(name string) string {
+	val, _ := s.lookupParamWithPresence(name)
+	return val
+}
+
+func (s *FakeShell) lookupParam(name string) string {
+	val, _ := s.lookupParamWithPresence(name)
+	return val
+}
+
+func (s *FakeShell) lookupParamWithPresence(name string) (string, bool) {
+	switch name {
+	case "$":
+		return strconv.Itoa(s.pid), true
+	case "?":
+		return strconv.Itoa(s.lastExit), true
+	case "#":
+		return strconv.Itoa(len(s.posArgs)), true
+	case "0":
+		return s.shellName, true
+	case "*", "@":
+		return strings.Join(s.posArgs, " "), true
+	case "PWD":
+		return s.cwd, true
+	}
+
+	if idx, err := strconv.Atoi(name); err == nil && idx >= 1 {
+		if idx <= len(s.posArgs) {
+			return s.posArgs[idx-1], true
+		}
+		return "", false
+	}
+
+	val, ok := s.vars[name]
+	return val, ok
+}
+
+// Execute evaluates a shell command line (supporting `;`, `&&`, `||`, functions,
+// subshells, arithmetic, printf, and positional parameters) and returns simulated output,
+// exit status, and whether the outer SSH session should terminate.
 func (s *FakeShell) Execute(rawLine string) (string, int, bool) {
 	trimmed := strings.TrimSpace(rawLine)
 	if trimmed == "" {
@@ -177,141 +369,171 @@ func (s *FakeShell) Execute(rawLine string) (string, int, bool) {
 	}
 
 	s.history = append(s.history, trimmed)
-	segments := splitCommandChain(trimmed)
-
-	var out strings.Builder
-	lastExit := 0
-	for _, seg := range segments {
-		if seg.requireZero && lastExit != 0 {
-			continue
-		}
-		segOut, code, exit := s.executeSingle(seg.cmd)
-		if segOut != "" {
-			out.WriteString(segOut)
-			if !strings.HasSuffix(segOut, "\n") {
-				out.WriteByte('\n')
-			}
-		}
-		lastExit = code
-		if exit {
-			return out.String(), code, true
-		}
+	if s.steps != nil {
+		*s.steps = 0
 	}
-	return out.String(), lastExit, false
+	return s.executeScript(trimmed)
 }
 
-type commandSegment struct {
-	cmd         string
-	requireZero bool
-}
-
-func splitCommandChain(input string) []commandSegment {
-	var segments []commandSegment
-	var cur strings.Builder
-	var quote rune
-	nextRequireZero := false
-
-	runes := []rune(input)
-	for i := 0; i < len(runes); i++ {
-		r := runes[i]
-		if quote != 0 {
-			if r == quote {
-				quote = 0
-			}
-			cur.WriteRune(r)
-			continue
-		}
-		if r == '\'' || r == '"' {
-			quote = r
-			cur.WriteRune(r)
-			continue
-		}
-		if r == ';' {
-			if cmd := strings.TrimSpace(cur.String()); cmd != "" {
-				segments = append(segments, commandSegment{cmd: cmd, requireZero: nextRequireZero})
-			}
-			cur.Reset()
-			nextRequireZero = false
-			continue
-		}
-		if r == '&' && i+1 < len(runes) && runes[i+1] == '&' {
-			if cmd := strings.TrimSpace(cur.String()); cmd != "" {
-				segments = append(segments, commandSegment{cmd: cmd, requireZero: nextRequireZero})
-			}
-			cur.Reset()
-			nextRequireZero = true
-			i++
-			continue
-		}
-		cur.WriteRune(r)
+func (s *FakeShell) executeScript(script string) (string, int, bool) {
+	if s.depth > maxShellDepth {
+		return fmt.Sprintf("%s: maximum recursion depth exceeded\n", s.shellName), 2, false
 	}
-	if cmd := strings.TrimSpace(cur.String()); cmd != "" {
-		segments = append(segments, commandSegment{cmd: cmd, requireZero: nextRequireZero})
-	}
-	return segments
-}
 
-func tokenizeArgs(cmd string) []string {
-	var args []string
-	var cur strings.Builder
-	var quote rune
-	inToken := false
-
-	for _, r := range cmd {
-		if quote != 0 {
-			if r == quote {
-				quote = 0
-			} else {
-				cur.WriteRune(r)
-			}
-			continue
-		}
-		if r == '\'' || r == '"' {
-			quote = r
-			inToken = true
-			continue
-		}
-		if r == ' ' || r == '\t' {
-			if inToken {
-				args = append(args, cur.String())
-				cur.Reset()
-				inToken = false
-			}
-			continue
-		}
-		cur.WriteRune(r)
-		inToken = true
-	}
-	if inToken {
-		args = append(args, cur.String())
-	}
-	return args
-}
-
-func (s *FakeShell) resolvePath(p string) string {
-	if p == "" || p == "~" {
-		return s.homeDir
-	}
-	if strings.HasPrefix(p, "~/") {
-		p = path.Join(s.homeDir, strings.TrimPrefix(p, "~/"))
-	} else if !strings.HasPrefix(p, "/") {
-		p = path.Join(s.cwd, p)
-	}
-	return path.Clean(p)
-}
-
-func (s *FakeShell) executeSingle(cmdLine string) (string, int, bool) {
-	args := tokenizeArgs(cmdLine)
-	if len(args) == 0 {
+	items := splitCommandList(script)
+	if len(items) == 0 {
 		return "", 0, false
 	}
 
-	cmd := args[0]
-	rest := args[1:]
+	var out strings.Builder
+	for _, item := range items {
+		if item.sep == sepAnd && s.lastExit != 0 {
+			continue
+		}
+		if item.sep == sepOr && s.lastExit == 0 {
+			continue
+		}
+
+		if s.steps != nil {
+			*s.steps++
+			if *s.steps > maxShellSteps {
+				out.WriteString(fmt.Sprintf("%s: execution step limit exceeded\n", s.shellName))
+				s.lastExit = 2
+				return out.String(), 2, false
+			}
+		}
+
+		segOut, code, exit := s.executeSegment(item.cmd)
+		if segOut != "" {
+			out.WriteString(segOut)
+		}
+		s.lastExit = code
+		if exit || s.returned {
+			return out.String(), code, exit
+		}
+	}
+	return out.String(), s.lastExit, false
+}
+
+func (s *FakeShell) executeSegment(segment string) (string, int, bool) {
+	trimmed := strings.TrimSpace(segment)
+	if trimmed == "" {
+		return "", 0, false
+	}
+
+	if name, body, ok := parseFuncDef(trimmed); ok {
+		s.funcs[name] = body
+		return "", 0, false
+	}
+
+	if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
+		if endIdx := findMatchingBrace(trimmed, 0); endIdx == len(trimmed)-1 {
+			return s.executeScript(trimmed[1:endIdx])
+		}
+	}
+
+	if strings.HasPrefix(trimmed, "(") && strings.HasSuffix(trimmed, ")") {
+		if endIdx := findMatchingParen(trimmed, 0); endIdx == len(trimmed)-1 {
+			sub := s.cloneSubshell(s.shellName, s.posArgs)
+			out, code, _ := sub.executeScript(trimmed[1:endIdx])
+			return out, code, false
+		}
+	}
+
+	assigns, args, discardStdout := expandCommandWords(trimmed, s)
+	if len(args) == 0 {
+		for k, v := range assigns {
+			s.vars[k] = v
+		}
+		return "", 0, false
+	}
+
+	var savedVars map[string]string
+	if len(assigns) > 0 {
+		savedVars = make(map[string]string, len(assigns))
+		for k, v := range assigns {
+			if prev, exists := s.vars[k]; exists {
+				savedVars[k] = prev
+			} else {
+				savedVars[k] = "\x00__UNSET__"
+			}
+			s.vars[k] = v
+		}
+		defer func() {
+			for k, prev := range savedVars {
+				if prev == "\x00__UNSET__" {
+					delete(s.vars, k)
+				} else {
+					s.vars[k] = prev
+				}
+			}
+		}()
+	}
+
+	out, code, exit := s.executeCommand(args[0], args[1:])
+	if discardStdout {
+		out = ""
+	}
+	return out, code, exit
+}
+
+func (s *FakeShell) executeCommand(cmd string, rest []string) (string, int, bool) {
+	// Function invocation takes precedence over external binaries when defined.
+	if body, ok := s.funcs[cmd]; ok {
+		return s.invokeFunction(body, rest)
+	}
 
 	switch cmd {
 	case "exit", "logout":
-		return "logout\n", 0, true
+		code := s.lastExit
+		if len(rest) > 0 {
+			if n, err := strconv.Atoi(rest[0]); err == nil {
+				code = n & 0xff
+			}
+		}
+		if s.depth == 0 {
+			return "logout\n", code, true
+		}
+		return "", code, true
+	case "return":
+		code := s.lastExit
+		if len(rest) > 0 {
+			if n, err := strconv.Atoi(rest[0]); err == nil {
+				code = n & 0xff
+			}
+		}
+		s.returned = true
+		return "", code, false
+	case "true", ":":
+		return "", 0, false
+	case "false":
+		return "", 1, false
+	case "sleep":
+		return "", 0, false
+	case "sh", "/bin/sh", "bash", "/bin/bash", "dash", "/bin/dash":
+		return s.handleSubshellExec(cmd, rest)
+	case "printf":
+		out, code := formatPrintf(rest, func(name, val string) {
+			if isValidIdent(name) {
+				s.vars[name] = val
+			}
+		})
+		return out, code, false
+	case "set":
+		return s.handleSet(rest)
+	case "shift":
+		return s.handleShift(rest)
+	case "export", "local":
+		return s.handleExport(rest)
+	case "unset":
+		for _, k := range rest {
+			delete(s.vars, k)
+		}
+		return "", 0, false
+	case "command":
+		return s.handleCommandBuiltin(rest)
+	case "which", "type":
+		return s.handleLookupCmd(cmd, rest)
 	case "whoami":
 		return s.username + "\n", 0, false
 	case "id":
@@ -335,7 +557,7 @@ func (s *FakeShell) executeSingle(cmdLine string) (string, int, bool) {
 	case "cat":
 		return s.handleCat(rest)
 	case "echo":
-		return strings.Join(rest, " ") + "\n", 0, false
+		return handleEcho(rest), 0, false
 	case "ps":
 		return s.handlePS(), 0, false
 	case "ip", "ifconfig":
@@ -363,7 +585,7 @@ func (s *FakeShell) executeSingle(cmdLine string) (string, int, bool) {
 	case "date":
 		return time.Now().UTC().Format("Mon Jan _2 15:04:05 UTC 2006") + "\n", 0, false
 	case "env":
-		return fmt.Sprintf("USER=%s\nHOME=%s\nSHELL=/bin/bash\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nLANG=C.UTF-8\n", s.username, s.homeDir), 0, false
+		return s.handleEnv(), 0, false
 	case "history":
 		var sb strings.Builder
 		for idx, h := range s.history {
@@ -393,10 +615,264 @@ func (s *FakeShell) executeSingle(cmdLine string) (string, int, bool) {
 	case "clear":
 		return "\x1b[H\x1b[2J", 0, false
 	case "help":
-		return "GNU bash, version 5.1.16(1)-release (x86_64-pc-linux-gnu)\nBuilt-in commands: cd, pwd, ls, cat, echo, id, whoami, uname, ps, ip, ss, df, free, uptime, env, history, exit\n", 0, false
+		return "GNU bash, version 5.1.16(1)-release (x86_64-pc-linux-gnu)\nBuilt-in commands: cd, pwd, ls, cat, echo, printf, set, shift, export, command, id, whoami, uname, ps, ip, ss, df, free, uptime, env, history, exit\n", 0, false
 	default:
-		return fmt.Sprintf("bash: %s: command not found\n", cmd), 127, false
+		return fmt.Sprintf("%s: %s: command not found\n", s.shellName, cmd), 127, false
 	}
+}
+
+func (s *FakeShell) invokeFunction(body string, callArgs []string) (string, int, bool) {
+	if s.depth+1 > maxShellDepth {
+		return fmt.Sprintf("%s: maximum function nesting level exceeded\n", s.shellName), 2, false
+	}
+
+	savedPos := s.posArgs
+	savedDepth := s.depth
+	savedReturned := s.returned
+
+	argsCopy := make([]string, len(callArgs))
+	copy(argsCopy, callArgs)
+	s.posArgs = argsCopy
+	s.depth = savedDepth + 1
+	s.returned = false
+
+	out, code, exit := s.executeScript(body)
+
+	s.posArgs = savedPos
+	s.depth = savedDepth
+	s.returned = savedReturned
+	return out, code, exit
+}
+
+func (s *FakeShell) handleSubshellExec(cmd string, args []string) (string, int, bool) {
+	hasDashC := false
+	idx := 0
+	for idx < len(args) {
+		a := args[idx]
+		if a == "--" {
+			idx++
+			break
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			if strings.Contains(a[1:], "c") {
+				hasDashC = true
+			}
+			idx++
+			continue
+		}
+		if strings.HasPrefix(a, "+") && len(a) > 1 {
+			idx++
+			continue
+		}
+		break
+	}
+
+	if !hasDashC || idx >= len(args) {
+		return "", 0, false
+	}
+
+	script := args[idx]
+	subName := path.Base(cmd)
+	var subPos []string
+	if idx+1 < len(args) {
+		subName = args[idx+1]
+		if idx+2 < len(args) {
+			subPos = args[idx+2:]
+		}
+	}
+
+	sub := s.cloneSubshell(subName, subPos)
+	out, code, _ := sub.executeScript(script)
+	return out, code, false
+}
+
+func (s *FakeShell) handleSet(args []string) (string, int, bool) {
+	if len(args) == 0 {
+		return s.handleEnv(), 0, false
+	}
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--" {
+			pos := make([]string, len(args[i+1:]))
+			copy(pos, args[i+1:])
+			s.posArgs = pos
+			return "", 0, false
+		}
+		if args[i] == "-o" || args[i] == "+o" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(args[i], "-") || strings.HasPrefix(args[i], "+") {
+			continue
+		}
+		pos := make([]string, len(args[i:]))
+		copy(pos, args[i:])
+		s.posArgs = pos
+		return "", 0, false
+	}
+	return "", 0, false
+}
+
+func (s *FakeShell) handleShift(args []string) (string, int, bool) {
+	n := 1
+	if len(args) > 0 {
+		parsed, err := strconv.Atoi(args[0])
+		if err != nil || parsed < 0 {
+			return fmt.Sprintf("%s: shift: %s: numeric argument required\n", s.shellName, args[0]), 1, false
+		}
+		n = parsed
+	}
+	if n > len(s.posArgs) {
+		return "", 1, false
+	}
+	s.posArgs = s.posArgs[n:]
+	return "", 0, false
+}
+
+func (s *FakeShell) handleExport(args []string) (string, int, bool) {
+	for _, a := range args {
+		if a == "-p" {
+			continue
+		}
+		if eq := strings.IndexByte(a, '='); eq > 0 && isValidIdent(a[:eq]) {
+			s.vars[a[:eq]] = a[eq+1:]
+		} else if isValidIdent(a) {
+			if _, ok := s.vars[a]; !ok {
+				s.vars[a] = ""
+			}
+		}
+	}
+	return "", 0, false
+}
+
+func (s *FakeShell) handleCommandBuiltin(args []string) (string, int, bool) {
+	modeV := false
+	modeVerbose := false
+	idx := 0
+	for idx < len(args) {
+		a := args[idx]
+		if a == "--" {
+			idx++
+			break
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			if strings.Contains(a, "v") {
+				modeV = true
+			}
+			if strings.Contains(a, "V") {
+				modeVerbose = true
+			}
+			idx++
+			continue
+		}
+		break
+	}
+	if idx >= len(args) {
+		return "", 0, false
+	}
+	if modeV || modeVerbose {
+		flag := "which"
+		if modeVerbose {
+			flag = "type"
+		}
+		return s.handleLookupCmd(flag, args[idx:])
+	}
+	return s.executeCommand(args[idx], args[idx+1:])
+}
+
+func (s *FakeShell) handleLookupCmd(mode string, targets []string) (string, int, bool) {
+	if len(targets) == 0 {
+		return "", 1, false
+	}
+	var out strings.Builder
+	exitCode := 0
+	for _, name := range targets {
+		if _, isFunc := s.funcs[name]; isFunc {
+			if mode == "type" {
+				out.WriteString(fmt.Sprintf("%s is a function\n", name))
+			} else {
+				out.WriteString(name + "\n")
+			}
+			continue
+		}
+		if _, isBuiltin := shellBuiltins[name]; isBuiltin {
+			if mode == "type" {
+				out.WriteString(fmt.Sprintf("%s is a shell builtin\n", name))
+			} else {
+				out.WriteString(name + "\n")
+			}
+			continue
+		}
+		if p, ok := simulatedBinaries[name]; ok {
+			if mode == "type" {
+				out.WriteString(fmt.Sprintf("%s is %s\n", name, p))
+			} else {
+				out.WriteString(p + "\n")
+			}
+			continue
+		}
+		exitCode = 1
+	}
+	return out.String(), exitCode, false
+}
+
+func handleEcho(args []string) string {
+	noNewline := false
+	interpretEscapes := false
+	idx := 0
+	for idx < len(args) {
+		a := args[idx]
+		if len(a) < 2 || a[0] != '-' {
+			break
+		}
+		validFlags := true
+		for i := 1; i < len(a); i++ {
+			if a[i] != 'n' && a[i] != 'e' && a[i] != 'E' {
+				validFlags = false
+				break
+			}
+		}
+		if !validFlags {
+			break
+		}
+		for i := 1; i < len(a); i++ {
+			switch a[i] {
+			case 'n':
+				noNewline = true
+			case 'e':
+				interpretEscapes = true
+			case 'E':
+				interpretEscapes = false
+			}
+		}
+		idx++
+	}
+
+	body := strings.Join(args[idx:], " ")
+	if interpretEscapes {
+		var stop bool
+		body, stop = unescapeEchoE(body)
+		if stop {
+			return body
+		}
+	}
+	if noNewline {
+		return body
+	}
+	return body + "\n"
+}
+
+func (s *FakeShell) handleEnv() string {
+	keys := make([]string, 0, len(s.vars))
+	for k := range s.vars {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var sb strings.Builder
+	for _, k := range keys {
+		sb.WriteString(fmt.Sprintf("%s=%s\n", k, s.vars[k]))
+	}
+	return sb.String()
 }
 
 func (s *FakeShell) handleUname(args []string) string {
@@ -421,12 +897,13 @@ func (s *FakeShell) handleCD(args []string) (string, int, bool) {
 	}
 	if _, ok := s.dirs[target]; ok {
 		s.cwd = target
+		s.vars["PWD"] = target
 		return "", 0, false
 	}
 	if _, ok := s.files[target]; ok {
-		return fmt.Sprintf("bash: cd: %s: Not a directory\n", args[0]), 1, false
+		return fmt.Sprintf("%s: cd: %s: Not a directory\n", s.shellName, args[0]), 1, false
 	}
-	return fmt.Sprintf("bash: cd: %s: No such file or directory\n", args[0]), 1, false
+	return fmt.Sprintf("%s: cd: %s: No such file or directory\n", s.shellName, args[0]), 1, false
 }
 
 func (s *FakeShell) handleLS(longDefault bool, args []string) (string, int, bool) {
@@ -520,13 +997,13 @@ func (s *FakeShell) handleCat(args []string) (string, int, bool) {
 }
 
 func (s *FakeShell) handlePS() string {
-	return `  PID TTY          TIME CMD
+	return fmt.Sprintf(`  PID TTY          TIME CMD
     1 ?        00:00:02 systemd
   412 ?        00:00:00 sshd
   894 ?        00:00:01 nginx
- 1208 pts/0    00:00:00 bash
- 1245 pts/0    00:00:00 ps
-`
+%5d pts/0    00:00:00 bash
+%5d pts/0    00:00:00 ps
+`, s.pid, s.pid+1)
 }
 
 func (s *FakeShell) handleIP(cmd string) string {
@@ -550,4 +1027,16 @@ func (s *FakeShell) handleNetstat() string {
 tcp    LISTEN  0       128     0.0.0.0:22           0.0.0.0:*
 tcp    LISTEN  0       511     0.0.0.0:80           0.0.0.0:*
 `
+}
+
+func (s *FakeShell) resolvePath(p string) string {
+	if p == "" || p == "~" {
+		return s.homeDir
+	}
+	if strings.HasPrefix(p, "~/") {
+		p = path.Join(s.homeDir, strings.TrimPrefix(p, "~/"))
+	} else if !strings.HasPrefix(p, "/") {
+		p = path.Join(s.cwd, p)
+	}
+	return path.Clean(p)
 }
